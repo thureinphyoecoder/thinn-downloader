@@ -1,0 +1,85 @@
+/* content.css - THINN Extension Styles */
+
+/* Floating Badge (THINN • N) */
+#__thinn_badge {
+  position: fixed;
+  top: 120px;
+  right: 16px;
+  background: rgba(15, 15, 15, 0.95);
+  color: #00eaff;
+  border: 1px solid rgba(0, 234, 255, 0.5);
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  z-index: 9999999;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.7);
+  opacity: 0.92;
+  transition: all 0.3s ease;
+  user-select: none;
+  backdrop-filter: blur(4px);
+}
+
+#__thinn_badge:hover {
+  opacity: 1;
+  transform: translateY(-2px);
+  box-shadow: 0 12px 30px rgba(0, 234, 255, 0.3);
+}
+
+/* Video Download Button (⬇️ THINN) */
+.__thinn_btn_wrapper {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2147483647;
+  pointer-events: auto;
+}
+
+.__thinn_btn_wrapper button {
+  background: rgba(15, 15, 15, 0.95);
+  color: #00eaff;
+  border: 1px solid #00eaff;
+  border-radius: 6px;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  transition: all 0.25s ease;
+  backdrop-filter: blur(4px);
+}
+
+.__thinn_btn_wrapper button:hover {
+  background: #00eaff;
+  color: #000;
+  transform: scale(1.05);
+  box-shadow: 0 4px 12px rgba(0, 234, 255, 0.4);
+}
+
+.__thinn_btn_wrapper button:active {
+  transform: scale(0.98);
+}
+
+/* Hide buttons on small or hidden videos */
+video[style*="display: none"],
+video[style*="visibility: hidden"],
+video[width="0"],
+video[height="0"] + .__thinn_btn_wrapper {
+  display: none !important;
+}
+
+/* Responsive adjustments (optional) */
+@media (max-width: 768px) {
+  #__thinn_badge {
+    top: 80px;
+    right: 12px;
+    font-size: 12px;
+    padding: 6px 10px;
+  }
+
+  .__thinn_btn_wrapper button {
+    font-size: 11px;
+    padding: 5px 10px;
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "com.thinn.downloader",
+  "description": "THINN Downloader Native Host",
+  "path": "/home/thureinphyoe/Desktop/Projects/thinn-downloader/thinn-host/thinn-native",
+  "type": "stdio",
+  "allowed_extensions": ["addon@thinn-downloader.local"]
+}

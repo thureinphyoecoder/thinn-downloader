@@ -1,0 +1,12 @@
+# Dependency folders
+node_modules/
+frontend/node_modules/
+
+# Build and binary folders
+build/
+bin/
+frontend/dist/
+
+# System files
+.DS_Store
+*.log
