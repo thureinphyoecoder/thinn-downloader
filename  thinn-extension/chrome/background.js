@@ -24,12 +24,17 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
 async function sendToThinn(url) {
   try {
-    await fetch("http://127.0.0.1:16888/download", {
+    const response = await fetch("http://127.0.0.1:16888/download", {
       method: "POST",
+      // mode: "no-cors" ကို ဖြုတ်လိုက်ပါ (CORS header တွေ backend မှာ ပါပြီးသားမို့)
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: url, format: "" }),
+      body: JSON.stringify({ url: url, format: "best" }),
     });
+
+    if (!response.ok) throw new Error("Server down");
+    console.log("✅ Sent to THINN");
   } catch (e) {
-    console.error("❌ THINN App offline");
+    // 💡 Error ကို အသေးစိတ် ကြည့်ရအောင် e ကို log ထုတ်မယ်
+    console.error("❌ THINN App offline. Reason:", e.message);
   }
 }

@@ -284,15 +284,29 @@ func probeFile(raw string) (finalURL string, size int64, err error) {
 }
 
 func (a *App) StartNewDownload(rawURL string) (string, error) {
+	fmt.Printf("🎯 StartNewDownload called with URL: %s\n", rawURL)
+
+	// 💡 Check if it's a video URL
+	cleanURL := a.getCleanURL(rawURL)
+	isVideo := a.isVideoSite(cleanURL) ||
+		strings.Contains(strings.ToLower(cleanURL), "youtube.com") ||
+		strings.Contains(strings.ToLower(cleanURL), "youtu.be")
+
+	if isVideo {
+		fmt.Printf("🎬 Detected video URL, using video engine\n")
+		// Use video engine with best quality
+		return a.startVideoDownload(cleanURL, "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best")
+	}
+
+	// Regular file download logic...
+	fmt.Printf("📄 Detected file URL, using regular download\n")
+
 	existing, _ := a.db.GetDownloadByURL(rawURL)
 	if existing != nil && existing.Status == "completed" {
 		return existing.ID, nil
 	}
 
 	id := uuid.New().String()
-
-	// 1. Probe (File အချက်အလက် ရှာဖွေခြင်း)
-	// 💡 ဤနေရာတွင် engine.Preflight(ctx, url) ကို ခေါ်သုံးနိုင်ပါသည်
 	res, err := engine.Preflight(a.ctx, rawURL)
 	if err != nil {
 		return "", err
@@ -300,17 +314,12 @@ func (a *App) StartNewDownload(rawURL string) (string, error) {
 
 	finalURL := res.FinalURL
 	size := res.TotalSize
-
-	// 2. Resolve path & FileName
 	dest := a.resolveDownloadPath(finalURL)
 	fileName := filepath.Base(dest)
 
-	// 3. ဖိုင်ရှိပြီးသားလား စစ်ဆေးခြင်း
 	if stat, err := os.Stat(dest); err == nil && stat.Size() == size {
 		_ = a.db.CreateDownload(id, fileName, finalURL, size)
 		_ = a.db.UpdateStatus(id, "completed")
-
-		// 💡 UI Update: အမည်ကို engine ဘက်က broadcast နဲ့ တူအောင် ပေးပါမယ်
 		a.emit("download:update", map[string]any{
 			"id":         id,
 			"url":        rawURL,
@@ -325,14 +334,11 @@ func (a *App) StartNewDownload(rawURL string) (string, error) {
 		return id, nil
 	}
 
-	// 4. DB မှာ Task အသစ် အရင်ဆောက်
 	if err := a.db.CreateDownload(id, fileName, finalURL, size); err != nil {
 		return "", err
 	}
 
-	// 5. Goroutine နဲ့ Engine စတင်ခြင်း
 	go func() {
-		// Context setup
 		ctx, cancel := context.WithCancel(a.ctx)
 		a.mu.Lock()
 		a.downloads[id] = cancel
@@ -344,7 +350,6 @@ func (a *App) StartNewDownload(rawURL string) (string, error) {
 			a.mu.Unlock()
 		}()
 
-		// Task အချက်အလက်များ
 		task := &engine.DownloadTask{
 			ID:        id,
 			URL:       finalURL,
@@ -353,8 +358,6 @@ func (a *App) StartNewDownload(rawURL string) (string, error) {
 			TotalSize: size,
 		}
 
-		// 💡 Engine ကို Context ပေးပြီး Start လုပ်ပါ
-		// e.broadcast ကနေ "download:update" event တွေကို ဆက်တိုက် လွှတ်ပေးနေမှာပါ
 		if err := a.engine.Start(ctx, task); err != nil {
 			a.emit("download:update", map[string]any{
 				"id":     id,
@@ -793,6 +796,7 @@ func (a *App) startInternalServer() {
 			return
 		}
 		a.openDialogWithFormat(req.URL, req.Format)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"dialog_opened"}`))
 	})

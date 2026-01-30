@@ -1,4 +1,4 @@
-const BACKEND_URL = "http://127.0.0.1:8888";
+const BACKEND_URL = "http://127.0.0.1:16888";
 let cachedVideoInfo = null;
 
 function findVideoPlayer() {
@@ -15,6 +15,10 @@ async function preFetchVideoData() {
     if (response.ok) {
       cachedVideoInfo = await response.json();
       console.log("✅ Video data cached.");
+      const menu = document.querySelector("#idm-dropdown-list");
+      if (menu && menu.classList.contains("show")) {
+        renderMenu(menu, cachedVideoInfo);
+      }
     }
   } catch (e) {
     console.warn("⚠️ Backend offline.");
@@ -22,41 +26,82 @@ async function preFetchVideoData() {
 }
 
 function renderMenu(menu, info) {
-  if (!info || !info.formats) {
-    menu.innerHTML = `<div class="idm-item" style="color:#ff4444">Fetching qualities...</div>`;
-    return;
-  }
+  // ၁။ Title ပြမယ်
+  const title = info ? info.title : document.title || "YouTube Video";
+  menu.innerHTML = `<div class="idm-title">${title.substring(0, 35)}...</div>`;
 
-  menu.innerHTML = `<div class="idm-title">${info.title.substring(0, 30)}...</div>`;
+  // ၂။ ပုံသေ List (ဒါတွေက အမြဲတမ်း အရင်ပေါ်နေမယ်)
+  const baseResolutions = [
+    { label: "1080p", fid: "bestvideo[height<=1080]+bestaudio/best" },
+    { label: "720p", fid: "bestvideo[height<=720]+bestaudio/best" },
+    { label: "480p", fid: "bestvideo[height<=480]+bestaudio/best" },
+    { label: "360p", fid: "bestvideo[height<=360]+bestaudio/best" },
+  ];
 
-  info.formats.forEach((f) => {
+  // Row ဆောက်တဲ့ Helper Function
+  const addRow = (label, formatId, sizeText) => {
     const row = document.createElement("div");
     row.className = "idm-item";
-
-    const size = f.filesize ? (f.filesize / 1048576).toFixed(1) + " MB" : "Check";
-    row.innerHTML = `<span>${f.resolution || "Auto"} (${f.ext})</span> <b>${size}</b>`;
+    row.innerHTML = `<span>${label} (MP4)</span> <b>${sizeText}</b>`;
 
     row.onclick = async (e) => {
       e.stopPropagation();
+      menu.classList.remove("show"); // ချက်ချင်းပိတ်မယ်
+      console.log("🚀 Sending to backend:", formatId);
+
       try {
         const res = await fetch(`${BACKEND_URL}/download`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url: window.location.href,
-            format: String(f.format_id),
-            title: info.title,
+            format: formatId,
+            title: title,
           }),
         });
-        if (res.ok) {
-          menu.classList.remove("show");
-        }
+        if (!res.ok) throw new Error("Server error");
       } catch (err) {
-        alert("Backend server error!");
+        console.error("❌ Fetch error:", err);
+        alert("Backend offline သို့မဟုတ် Error တက်နေပါတယ်!");
       }
     };
     menu.appendChild(row);
-  });
+  };
+
+  // ၃။ Logic: Info မရှိသေးရင် Base တွေကိုပြ၊ ရှိရင် Info ထဲက အစုံကိုပြ
+  if (!info || !info.formats) {
+    // Fetch မပြီးသေးခင် အခြေခံ ၄ ခုကို အရင်ပြထားမယ်
+    baseResolutions.forEach((b) => addRow(b.label, b.fid, "Ready"));
+
+    const loader = document.createElement("div");
+    loader.className = "idm-item loading-text";
+    loader.style.fontSize = "10px";
+    loader.style.color = "#aaa";
+    loader.innerText = "Searching for more (4K/8K)...";
+    menu.appendChild(loader);
+  } else {
+    // Fetch ပြီးသွားရင် တကယ့် Format အစုံကို Resolution အကြီးကနေ အသေး အစဉ်လိုက်ပြမယ်
+    info.formats.forEach((f) => {
+      const size = f.filesize ? (f.filesize / 1048576).toFixed(1) + " MB" : "Best Quality";
+      addRow(f.resolution, f.format_id, size);
+    });
+  }
+}
+
+async function sendDownload(formatId, title) {
+  try {
+    await fetch(`${BACKEND_URL}/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: window.location.href,
+        format: formatId,
+        title: title,
+      }),
+    });
+  } catch (err) {
+    console.error("Download failed", err);
+  }
 }
 
 function injectIDM() {

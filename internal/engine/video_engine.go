@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"thinn-downloader/internal/store"
@@ -53,141 +55,198 @@ func (v *VideoEngine) Start(ctx context.Context, task *VideoTask) error {
 		return errors.New("video url required")
 	}
 
-	_ = v.db.UpdateStatus(task.ID, "probing")
+	ytAbs, err := filepath.Abs(v.ytDlpPath)
+	if err != nil {
+		return err
+	}
+	ffAbs, err := filepath.Abs(v.ffmpegPath)
+	if err != nil {
+		return err
+	}
+	ffDir := filepath.Dir(ffAbs)
+
+	if _, err := os.Stat(ytAbs); err != nil {
+		return fmt.Errorf("yt-dlp not found: %s", ytAbs)
+	}
+	if _, err := os.Stat(ffAbs); err != nil {
+		return fmt.Errorf("ffmpeg not found: %s", ffAbs)
+	}
+
 	v.emit(map[string]any{
+		"event":  "download:update",
 		"id":     task.ID,
-		"type":   "video",
-		"status": "probing",
+		"status": "downloading",
 	})
 
-	ytAbs, _ := filepath.Abs(v.ytDlpPath)
-	ytDir := filepath.Dir(ytAbs)
-	absDeno := filepath.Join(ytDir, "..", "deno_bundle", "deno")
+	selectedFormat := buildFormat(task.Format)
 
 	args := []string{
-		"--newline", "--progress", "--no-playlist", "--continue", "--ignore-config",
-		"--no-cache-dir",
-		"--js-runtime", "deno:" + absDeno,
-		"--ffmpeg-location", v.ffmpegPath,
+		"--newline",
+		"--progress",
+		"--no-check-certificate",
+		"--force-ipv4",
+		"-f", selectedFormat,
+		"--ffmpeg-location", ffDir,
 		"--merge-output-format", "mp4",
-		"--extractor-args", "youtube:player_client=web,android",
-		"-o", filepath.Join(task.DestDir, "%(title)s.%(ext)s"),
+		"--user-agent", "Mozilla/5.0",
+		"-o", filepath.Join(task.DestDir, "%(title).100s.%(ext)s"),
+		task.URL,
 	}
-
-	if task.Format != "" {
-		args = append(args, "-f", fmt.Sprintf("%s+bestaudio/best", task.Format))
-	} else {
-		args = append(args, "-f", "bestvideo+bestaudio/best")
-	}
-	args = append(args, task.URL)
 
 	cmd := exec.CommandContext(ctx, ytAbs, args...)
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
+
+	cmd.Env = append(
+		os.Environ(),
+		fmt.Sprintf("PATH=%s%c%s", ffDir, os.PathListSeparator, os.Getenv("PATH")),
+	)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
 
 	if err := cmd.Start(); err != nil {
-		_ = v.db.MarkFailed(task.ID, err.Error())
 		return err
 	}
 
-	// အခု Error တက်နေတဲ့ parseOutput ပါ
-	go v.parseOutput(task.ID, stdout)
-	go v.parseOutput(task.ID, stderr)
+	var wg sync.WaitGroup
+	wg.Add(2)
 
-	if err := cmd.Wait(); err != nil {
-		_ = v.db.MarkFailed(task.ID, err.Error())
+	go v.consumeOutput(&wg, task.ID, stdout)
+	go v.consumeOutput(&wg, task.ID, stderr)
+
+	// ✅ CRITICAL ORDER
+	err = cmd.Wait()
+	wg.Wait()
+
+	if err != nil {
+		errMsg := fmt.Sprintf("process failed: %v", err)
+		v.emit(map[string]any{
+			"event":  "download:update",
+			"id":     task.ID,
+			"status": "failed",
+			"error":  errMsg,
+		})
+		_ = v.db.MarkFailed(task.ID, errMsg)
 		return err
 	}
 
-	// ✅ COMPLETED EMIT (တိတိကျကျ)
 	v.emit(map[string]any{
+		"event":      "download:update",
 		"id":         task.ID,
-		"type":       "file",
 		"status":     "completed",
-		"downloaded": int64(100 * 1000),
-		"total_size": int64(100 * 1000),
+		"downloaded": 100,
 	})
 
 	_ = v.db.UpdateStatus(task.ID, "completed")
 	return nil
-
 }
 
-func (v *VideoEngine) parseOutput(id string, r io.Reader) {
+func (v *VideoEngine) consumeOutput(wg *sync.WaitGroup, id string, r io.Reader) {
+	defer wg.Done()
+
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var lastEmit time.Time
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		var percent float64 = -1
-		var speed float64
-		var eta string
+		v.parseOutputLine(id, line)
+	}
+}
 
-		if m := rePercent.FindStringSubmatch(line); len(m) == 2 {
-			percent, _ = strconv.ParseFloat(m[1], 64)
-		}
-		if m := reSpeed.FindStringSubmatch(line); len(m) == 3 {
-			val, _ := strconv.ParseFloat(m[1], 64)
-			unit := strings.ToLower(m[2])
-			if strings.Contains(unit, "g") {
-				val *= 1024 * 1024 * 1024
-			} else if strings.Contains(unit, "m") {
-				val *= 1024 * 1024
-			} else if strings.Contains(unit, "k") {
-				val *= 1024
-			}
-			speed = val
-		}
-		if m := reETA.FindStringSubmatch(line); len(m) == 2 {
-			eta = m[1]
-		}
+func buildFormat(userFmt string) string {
+	if userFmt == "" {
+		return "bestvideo+bestaudio/best"
+	}
 
-		if percent >= 0 && time.Since(lastEmit) > 200*time.Millisecond {
-			// fake total = 100 for UI
-			downloaded := int64(percent * 1000)
-			total := int64(100 * 1000)
+	re := regexp.MustCompile(`(\d+)p`)
+	if m := re.FindStringSubmatch(userFmt); len(m) == 2 {
+		h := m[1]
+		return fmt.Sprintf(
+			"bestvideo[height<=%s]+bestaudio/best[height<=%s]",
+			h, h,
+		)
+	}
 
-			v.emit(map[string]any{
-				"id":         id,
-				"type":       "file",
-				"status":     "downloading",
-				"downloaded": downloaded,
-				"total_size": total,
-				"speed":      speed,
-				"eta":        eta,
-				"file_name":  "Video Download",
-			})
-			lastEmit = time.Now()
+	return "bestvideo+bestaudio/best"
+}
 
+func (v *VideoEngine) parseOutputLine(id string, line string) {
+	update := map[string]any{
+		"event":  "download:update",
+		"id":     id,
+		"status": "downloading",
+	}
+
+	found := false
+
+	// Progress percentage
+	if m := rePercent.FindStringSubmatch(line); len(m) == 2 {
+		if p, err := strconv.ParseFloat(m[1], 64); err == nil {
+			update["downloaded"] = int64(p)
+			update["total_size"] = int64(100)
+			found = true
 		}
+	}
+
+	// Download speed
+	if m := reSpeed.FindStringSubmatch(line); len(m) == 3 {
+		speedVal, _ := strconv.ParseFloat(m[1], 64)
+		unit := m[2]
+
+		var factor float64 = 1
+		switch unit {
+		case "K", "Ki":
+			factor = 1024
+		case "M", "Mi":
+			factor = 1024 * 1024
+		case "G", "Gi":
+			factor = 1024 * 1024 * 1024
+		}
+		update["speed"] = int64(speedVal * factor)
+		found = true
+	}
+
+	// ETA
+	if m := reETA.FindStringSubmatch(line); len(m) == 2 {
+		update["eta"] = m[1]
+		found = true
+	}
+
+	if found {
+		v.emit(update)
 	}
 }
 
 func (v *VideoEngine) FetchInfo(url string) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	url = normalizeYouTubeURL(url)
 	ytAbs, _ := filepath.Abs(v.ytDlpPath)
-	ytDir := filepath.Dir(ytAbs)
-	absDeno := filepath.Join(ytDir, "..", "deno_bundle", "deno")
-
-	fmt.Println("🔍 DEBUG PATHS:")
-	fmt.Println("YT-DLP:", ytAbs)
-	fmt.Println("DENO:", absDeno)
 
 	args := []string{
-		"--no-playlist", "--skip-download", "--print-json", "--ignore-config",
-		"--js-runtime", "deno:" + absDeno,
-		"--extractor-args", "youtube:player_client=web",
+		"--dump-json",
+		"--no-playlist",
+		"--skip-download",
+		"--no-check-certificate", // 💡 ဒါလေး ထည့်ပါ
+		"--force-ipv4",           // 💡 IPv6 ကြောင့် error တက်တတ်လို့ IPv4 ပဲ သုံးမယ်
+		"--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
 		url,
 	}
 
 	cmd := exec.CommandContext(ctx, ytAbs, args...)
 	var stdout bytes.Buffer
+	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
 	if err := cmd.Run(); err != nil {
+		fmt.Println("❌ yt-dlp error:", stderr.String())
 		return nil, err
 	}
 
@@ -195,10 +254,12 @@ func (v *VideoEngine) FetchInfo(url string) (map[string]any, error) {
 	if err := json.Unmarshal(stdout.Bytes(), &raw); err != nil {
 		return nil, err
 	}
+
 	formatsRaw, _ := raw["formats"].([]any)
+	fmt.Printf("✅ yt-dlp returned %d formats for: %s\n", len(formatsRaw), raw["title"])
 
 	return map[string]any{
-		"title":   raw["title"].(string),
+		"title":   raw["title"],
 		"formats": normalizeFormats(formatsRaw),
 	}, nil
 }
@@ -213,52 +274,122 @@ func normalizeYouTubeURL(u string) string {
 	return u
 }
 
-func normalizeFormats(formats []any) []map[string]any {
-	bestByHeight := map[int]map[string]any{}
-	for _, f := range formats {
-		m, ok := f.(map[string]any)
+func normalizeFormats(raw []any) []map[string]any {
+	var results []map[string]any
+	seen := make(map[string]bool)
+
+	fmt.Println("\n=== Processing formats ===")
+
+	for _, f := range raw {
+		fmtMap, ok := f.(map[string]any)
 		if !ok {
 			continue
 		}
-		hVal, _ := m["height"].(float64)
-		height := int(hVal)
+
+		height := toInt64(fmtMap["height"], 0)
+		vcodec, _ := fmtMap["vcodec"].(string)
+		acodec, _ := fmtMap["acodec"].(string)
+		formatID := fmt.Sprintf("%v", fmtMap["format_id"])
+
+		// Skip storyboards
+		if strings.HasPrefix(formatID, "sb") {
+			continue
+		}
+
 		if height <= 0 {
 			continue
 		}
-		vcodec, _ := m["vcodec"].(string)
+
 		if vcodec == "none" || vcodec == "" {
 			continue
 		}
 
-		fid, _ := m["format_id"].(string)
-		ext, _ := m["ext"].(string)
-
-		size := toInt64(m["filesize"], m["filesize_approx"])
-		if _, found := bestByHeight[height]; !found {
-
-			bestByHeight[height] = map[string]any{
-				"height":     height,
-				"resolution": fmt.Sprintf("%dp", height),
-				"format_id":  fid,
-				"ext":        ext,
-				"filesize":   size,
-			}
+		// Resolution label
+		resLabel := ""
+		switch {
+		case height >= 4320:
+			resLabel = "8K (4320p)"
+		case height >= 2880:
+			resLabel = "5K (2880p)"
+		case height >= 2160:
+			resLabel = "4K (2160p)"
+		case height >= 1440:
+			resLabel = "2K (1440p)"
+		case height >= 1080:
+			resLabel = "1080p (Full HD)"
+		case height >= 720:
+			resLabel = "720p (HD)"
+		case height >= 480:
+			resLabel = "480p"
+		case height >= 360:
+			resLabel = "360p"
+		case height >= 240:
+			resLabel = "240p"
+		case height >= 144:
+			resLabel = "144p"
+		default:
+			resLabel = fmt.Sprintf("%dp", height)
 		}
+
+		if seen[resLabel] {
+			continue
+		}
+
+		fmt.Printf("  ✅ Format %s: %s (vcodec=%s, acodec=%s)\n",
+			formatID, resLabel, vcodec, acodec)
+
+		fID := ""
+		if id, ok := fmtMap["format_id"].(string); ok {
+			fID = id
+		} else {
+			fID = fmt.Sprintf("%v", fmtMap["format_id"])
+		}
+
+		size := toInt64(fmtMap["filesize"], 0)
+		if size == 0 {
+			size = toInt64(fmtMap["filesize_approx"], 0)
+		}
+
+		results = append(results, map[string]any{
+			"format_id":  fID,
+			"resolution": resLabel,
+			"height":     height,
+			"ext":        "mp4",
+			"filesize":   size,
+		})
+		seen[resLabel] = true
 	}
-	var out []map[string]any
-	for _, v := range bestByHeight {
-		out = append(out, v)
+
+	sort.Slice(results, func(i, j int) bool {
+		return results[i]["height"].(int64) > results[j]["height"].(int64)
+	})
+
+	fmt.Printf("\n=== Final: %d unique resolutions ===\n\n", len(results))
+	for _, r := range results {
+		fmt.Printf("  - %s (format_id=%s)\n", r["resolution"], r["format_id"])
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i]["height"].(int) > out[j]["height"].(int) })
-	return out
+
+	return results
 }
 
-func toInt64(v1, v2 any) int64 {
-	if n, ok := v1.(float64); ok {
-		return int64(n)
+func toInt64(v any, defaultVal int64) int64 {
+	if v == nil {
+		return defaultVal
 	}
-	if n, ok := v2.(float64); ok {
-		return int64(n)
+	switch i := v.(type) {
+	case float64:
+		return int64(i)
+	case int:
+		return int64(i)
+	case int64:
+		return i
+	case string:
+		f, err := strconv.ParseFloat(i, 64)
+		if err != nil {
+			return defaultVal
+		}
+		return int64(f)
+	default:
+		return defaultVal
 	}
-	return 0
 }

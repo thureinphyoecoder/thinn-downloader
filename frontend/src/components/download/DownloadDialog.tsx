@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Pause, Play, X, Zap, FolderOpen, Globe, HardDrive } from "lucide-react";
-import { EventsOn } from "../../../wailsjs/runtime/runtime";
+import { EventsOn, EventsOff } from "../../../wailsjs/runtime/runtime";
 import {
   StartNewDownload,
   PauseDownload,
   ResumeDownload,
   OpenFileLocation,
 } from "../../../wailsjs/go/app/App";
-import { useDownloadStore } from "../../store/downloadStore"; // 💡 Store အမည်ကို စစ်ပါ
+import { useDownloadStore } from "../../store/downloadStore";
 
 export default function DownloadDialog({ url, dialogId, onClose }: any) {
   const [progress, setProgress] = useState<any>({
@@ -23,7 +23,33 @@ export default function DownloadDialog({ url, dialogId, onClose }: any) {
 
   const [activeId, setActiveId] = useState<string | null>(dialogId);
 
-  // 💡 Size Formatter (GB အထိ ပြပေးမယ်)
+  // 💡 Event listener setup
+  useEffect(() => {
+    const handler = (data: any) => {
+      // 💡 အရေးကြီးဆုံးအချက်: Go က ပို့တဲ့ ID နဲ့ Dialog ရဲ့ ID ကို သေချာတိုက်စစ်ပါ
+      if (data.id === activeId || data.id === dialogId) {
+        setProgress((prev: any) => {
+          // Go ဘက်က 'downloaded' ကို 0-100 range နဲ့ ပို့နေတာလား
+          // ဒါမှမဟုတ် bytes အစစ်နဲ့ ပို့နေတာလားဆိုတာပေါ်မူတည်ပြီး တွက်ရမယ်
+
+          return {
+            ...prev,
+            status: data.status || prev.status,
+            // Go ဘက်က 'downloaded' ဆိုတဲ့ key နဲ့ ပို့တာ သေချာပါစေ
+            downloaded: data.downloaded ?? prev.downloaded,
+            total_size: data.total_size ?? prev.total_size,
+            speed: data.speed ?? prev.speed,
+            file_name: data.file_name ?? prev.file_name,
+          };
+        });
+      }
+      useDownloadStore.getState().updateDownload(data);
+    };
+
+    EventsOn("download:update", handler);
+    return () => EventsOff("download:update");
+  }, [activeId, dialogId]);
+
   const formatSize = (bytes: number) => {
     if (!bytes || bytes === 0) return "0 B";
     const k = 1024;
@@ -32,42 +58,53 @@ export default function DownloadDialog({ url, dialogId, onClose }: any) {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
   };
 
-  EventsOn("download:update", (data: any) => {
-    // Backend က data လာတာနဲ့ store ထဲက updateDownload ကို လှမ်းခေါ်မယ်
-    useDownloadStore.getState().updateDownload(data);
-  });
-
   const handleStart = async () => {
     setProgress((p: any) => ({ ...p, status: "starting" }));
+
     try {
       const id = await StartNewDownload(url);
       if (id) {
         setActiveId(id);
-        // Start လုပ်ပြီးတာနဲ့ Dashboard မှာ ချက်ချင်းပေါ်အောင် fetch တစ်ခါလုပ်မယ်
+        setProgress((prev: any) => ({ ...prev, id: id }));
         await useDownloadStore.getState().fetchDownloads();
+      } else {
+        console.error("❌ No ID returned from StartNewDownload");
       }
     } catch (err) {
-      console.error("Failed to start:", err);
+      console.error("❌ Failed to start download:", err);
+      setProgress((p: any) => ({
+        ...p,
+        status: "failed",
+        error: String(err),
+      }));
     }
   };
 
   const handlePauseResume = async () => {
-    if (!activeId) return;
+    if (!activeId) {
+      console.warn("⚠️  No active ID for pause/resume");
+      return;
+    }
+
     try {
       if (progress.status === "paused") {
+        console.log("▶️  Resuming download:", activeId);
         await ResumeDownload(activeId);
       } else {
+        console.log("⏸️  Pausing download:", activeId);
         await PauseDownload(activeId);
       }
     } catch (err) {
-      console.error("Action failed:", err);
+      console.error("❌ Pause/Resume failed:", err);
     }
   };
 
   const percentage =
     progress.total_size > 0
       ? Math.min(Math.round((progress.downloaded / progress.total_size) * 100), 100)
-      : 0;
+      : progress.status === "downloading"
+        ? progress.downloaded
+        : 0;
 
   const speedMB = (progress.speed / 1024 / 1024).toFixed(2);
 
@@ -149,9 +186,10 @@ export default function DownloadDialog({ url, dialogId, onClose }: any) {
                 whileHover={{ scale: 1.01 }}
                 whileTap={{ scale: 0.99 }}
                 onClick={handleStart}
-                className="w-full py-5 bg-white text-black font-black italic uppercase tracking-[0.2em] rounded-sm"
+                disabled={progress.status === "starting"}
+                className="w-full py-5 bg-white text-black font-black italic uppercase tracking-[0.2em] rounded-sm disabled:opacity-50"
               >
-                Engage System
+                {progress.status === "starting" ? "Initializing..." : "Start Download"}
               </motion.button>
             ) : progress.status === "completed" ? (
               <motion.button
@@ -163,6 +201,13 @@ export default function DownloadDialog({ url, dialogId, onClose }: any) {
               >
                 <FolderOpen size={18} /> Open Directory
               </motion.button>
+            ) : progress.status === "failed" ? (
+              <motion.div
+                key="error"
+                className="w-full py-5 bg-red-500/20 border border-red-500/50 text-red-400 font-mono text-xs rounded-sm text-center"
+              >
+                Error: {progress.error || "Download failed"}
+              </motion.div>
             ) : (
               <div className="grid grid-cols-2 gap-4">
                 <button
@@ -175,7 +220,7 @@ export default function DownloadDialog({ url, dialogId, onClose }: any) {
                     </>
                   ) : (
                     <>
-                      <Pause size={14} className="fill-current" /> Halt
+                      <Pause size={14} className="fill-current" /> Pause
                     </>
                   )}
                 </button>
